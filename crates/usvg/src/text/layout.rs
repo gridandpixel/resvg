@@ -920,36 +920,10 @@ fn process_chunk(
             continue;
         }
 
-        // Overwrite span's glyphs.
-        let mut iter = tmp_glyphs.into_iter();
-        while let Some(new_glyph) = iter.next() {
-            if !span_contains(span, new_glyph.byte_idx) {
-                continue;
-            }
-
-            let Some(idx) = glyphs.iter().position(|g| g.byte_idx == new_glyph.byte_idx) else {
-                continue;
-            };
-
-            let prev_cluster_len = glyphs[idx].cluster_len;
-            if prev_cluster_len < new_glyph.cluster_len {
-                // If the new font represents the same cluster with fewer glyphs
-                // then remove remaining glyphs.
-                for _ in 1..new_glyph.cluster_len {
-                    glyphs.remove(idx + 1);
-                }
-            } else if prev_cluster_len > new_glyph.cluster_len {
-                // If the new font represents the same cluster with more glyphs
-                // then insert them after the current one.
-                for j in 1..prev_cluster_len {
-                    if let Some(g) = iter.next() {
-                        glyphs.insert(idx + j, g);
-                    }
-                }
-            }
-
-            glyphs[idx] = new_glyph;
-        }
+        // Overwrite the glyphs of the text that is wholly the span's.
+        replace_clusters(&mut glyphs, tmp_glyphs, chunk.text.len(), |range, _, _| {
+            span.start <= range.start && range.end <= span.end
+        });
     }
 
     // Convert glyphs to clusters.
@@ -1278,6 +1252,59 @@ impl DatabaseExt for Database {
     }
 }
 
+/// Replaces stretches of `glyphs` with the same stretches of `replacements`
+/// that `take` accepts.
+///
+/// A stretch runs from one cluster start the two shapings share to the next, or to the
+/// end of the text, which makes it the smallest piece of text they can be swapped over.
+/// Matching glyph by glyph would not do, because two fonts can shape the same text into
+/// a different number of glyphs and clusters: an emoji with a skin tone can be one glyph
+/// in one font and several missing ones in another. A stretch's glyphs sit together in
+/// both lists, since each bidi run is shaped on its own and a run's edges are cluster
+/// starts in both.
+///
+/// `take` is given the stretch's bytes, the glyphs it would replace and the glyphs
+/// it would replace them with.
+fn replace_clusters(
+    glyphs: &mut Vec<Glyph>,
+    replacements: Vec<Glyph>,
+    text_len: usize,
+    mut take: impl FnMut(std::ops::Range<usize>, &[Glyph], &[Glyph]) -> bool,
+) {
+    let new_starts = cluster_starts(&replacements);
+    let mut shared: Vec<usize> = cluster_starts(glyphs)
+        .into_iter()
+        .filter(|start| new_starts.binary_search(start).is_ok())
+        .collect();
+    shared.push(text_len);
+
+    for bounds in shared.windows(2) {
+        let range = bounds[0]..bounds[1];
+        let covered = |g: &Glyph| range.contains(&g.byte_idx.value());
+
+        let Some(at) = glyphs.iter().position(covered) else {
+            continue;
+        };
+
+        let old: Vec<Glyph> = glyphs.iter().filter(|g| covered(g)).cloned().collect();
+        let new: Vec<Glyph> = replacements.iter().filter(|g| covered(g)).cloned().collect();
+        if new.is_empty() || !take(range.clone(), &old, &new) {
+            continue;
+        }
+
+        glyphs.retain(|g| !covered(g));
+        glyphs.splice(at..at, new);
+    }
+}
+
+/// The first byte of every cluster, in text order.
+fn cluster_starts(glyphs: &[Glyph]) -> Vec<usize> {
+    let mut starts: Vec<usize> = glyphs.iter().map(|g| g.byte_idx.value()).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
 /// Text shaping with font fallback.
 pub(crate) fn shape_text(
     text: &str,
@@ -1328,20 +1355,10 @@ pub(crate) fn shape_text(
                 break 'outer;
             }
 
-            // We assume, that shaping with an any font will produce the same amount of glyphs.
-            // This is incorrect, but good enough for now.
-            if glyphs.len() != fallback_glyphs.len() {
-                break 'outer;
-            }
-
-            // TODO: Replace clusters and not glyphs. This should be more accurate.
-
-            // Copy new glyphs.
-            for i in 0..glyphs.len() {
-                if glyphs[i].is_missing() && !fallback_glyphs[i].is_missing() {
-                    glyphs[i] = fallback_glyphs[i].clone();
-                }
-            }
+            // Take the fallback's glyphs where it draws what this font could not.
+            replace_clusters(&mut glyphs, fallback_glyphs, text.len(), |_, old, new| {
+                old.iter().any(Glyph::is_missing) && !new.iter().any(Glyph::is_missing)
+            });
 
             // Remember this font.
             used_fonts.push(fallback_font.id);
@@ -1434,7 +1451,6 @@ fn shape_text_with_font(
 
                 glyphs.push(Glyph {
                     byte_idx: ByteIndex::new(idx),
-                    cluster_len: end.checked_sub(start).unwrap_or(0), // TODO: can fail?
                     text: sub_text[start..end].to_string(),
                     id: GlyphId(info.glyph_id as u16),
                     dx: pos.x_offset,
@@ -1527,9 +1543,6 @@ pub(crate) struct Glyph {
     ///
     /// We use it to match a glyph with a character in the text chunk and therefore with the style.
     pub(crate) byte_idx: ByteIndex,
-
-    // The length of the cluster in bytes.
-    pub(crate) cluster_len: usize,
 
     /// The text from the original string that corresponds to that glyph.
     pub(crate) text: String,
